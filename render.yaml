@@ -17,6 +17,6 @@ services:
       - key: R2_SECRET_ACCESS_KEY
         sync: false
       - key: R2_BUCKET_NAME
-        value: business
+        value: tripples
       - key: R2_PREFIX
         value: tripple-s
