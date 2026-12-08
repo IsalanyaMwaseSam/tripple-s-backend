@@ -35,8 +35,12 @@ const {
   isValidHexColor,
   validatePasswordStrength,
   detectVerifiedImage,
+  detectVerifiedMedia,
   getClientIp,
+  sendAlertEmail,
 } = require('./utils/security');
+const createPortalRouter = require('./routes/portalRoutes');
+const createCmsRouter = require('./routes/cmsRoutes');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -49,7 +53,6 @@ if (!process.env.JWT_SECRET) {
   console.warn('Warning: JWT_SECRET is not set. Set JWT_SECRET in production environment.');
 }
 
-// Security headers (allow cross-origin images for separate frontend domain)
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -57,21 +60,18 @@ app.use(
   })
 );
 
-// CORS configuration
 const corsOptions = process.env.CORS_ORIGIN
   ? {
       origin: process.env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean),
     }
   : {};
 app.use(cors(corsOptions));
-
-// Strict JSON body size cap to block payload flooding
 app.use(express.json({ limit: '50kb' }));
 
 // Rate limiters
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 120,
+  max: 140,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: 'Too many requests. Please slow down and try again shortly.' },
@@ -90,7 +90,7 @@ const inquiryLimiter = rateLimit({
   max: 6,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: 'You have sent several inquiries recently. Please wait 15 minutes or contact us on WhatsApp.' },
+  message: { message: 'You have sent several requests recently. Please wait 15 minutes or WhatsApp us.' },
 });
 
 const visitLimiter = rateLimit({
@@ -111,9 +111,7 @@ if (!fs.existsSync(uploadsDir)) {
 
 const storeVerifiedImage = async (file) => {
   const verified = detectVerifiedImage(file.buffer);
-  if (!verified) {
-    throw new Error('INVALID_IMAGE_BYTES');
-  }
+  if (!verified) throw new Error('INVALID_IMAGE_BYTES');
 
   const randomHex = crypto.randomBytes(8).toString('hex');
   const filename = `${Date.now()}-${randomHex}${verified.ext}`;
@@ -125,45 +123,56 @@ const storeVerifiedImage = async (file) => {
   } else {
     fs.writeFileSync(path.join(uploadsDir, filename), file.buffer);
   }
-
-  return { filename, relativeKey, imageUrl };
+  return { filename, relativeKey, imageUrl, kind: 'image' };
 };
 
-const removeStoredImage = async (relativeKey) => {
+const storeVerifiedMedia = async (file) => {
+  const verified = detectVerifiedMedia(file.buffer);
+  if (!verified) throw new Error('INVALID_MEDIA_BYTES');
+
+  const randomHex = crypto.randomBytes(8).toString('hex');
+  const filename = `${Date.now()}-${randomHex}${verified.ext}`;
+  const relativeKey = `uploads/${filename}`;
+  const imageUrl = `/uploads/${filename}`;
+
+  if (isR2Configured) {
+    await uploadBufferToR2(file.buffer, relativeKey, verified.mime);
+  } else {
+    fs.writeFileSync(path.join(uploadsDir, filename), file.buffer);
+  }
+  return { filename, relativeKey, imageUrl, kind: verified.kind };
+};
+
+const removeStoredMedia = async (relativeKey) => {
   if (!relativeKey || !relativeKey.startsWith('uploads/')) return;
   const filename = path.basename(relativeKey);
-
   if (isR2Configured) {
     await deleteFromR2(`uploads/${filename}`);
   }
-
   const localPath = path.join(uploadsDir, filename);
   fs.unlink(localPath, (err) => {
     if (err && err.code !== 'ENOENT') {
-      console.error('Failed to delete local image:', err);
+      console.error('Failed to delete local media:', err);
     }
   });
 };
 
-// Multer memory storage (blocks non-image MIME types & caps file size at 6MB)
-const ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
-const upload = multer({
+// Image-only uploader (6MB max)
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const imageUpload = multer({
   storage: multer.memoryStorage(),
   fileFilter: (req, file, cb) => {
-    if (file.mimetype && ALLOWED_MIMES.has(file.mimetype.toLowerCase())) {
+    if (file.mimetype && ALLOWED_IMAGE_MIMES.has(file.mimetype.toLowerCase())) {
       cb(null, true);
     } else {
       cb(new Error('Only JPG, PNG, GIF, or WebP images are allowed'), false);
     }
   },
-  limits: {
-    fileSize: 6 * 1024 * 1024,
-    files: 1,
-  },
+  limits: { fileSize: 6 * 1024 * 1024, files: 1 },
 });
 
 const handleImageUpload = (req, res, next) => {
-  upload.single('image')(req, res, (err) => {
+  imageUpload.single('image')(req, res, (err) => {
     if (!err) return next();
     if (err.code === 'LIMIT_FILE_SIZE') {
       return res.status(400).json({ message: 'Image is too large. Maximum size is 6MB.' });
@@ -172,17 +181,52 @@ const handleImageUpload = (req, res, next) => {
   });
 };
 
-// Strict JWT + DB token_version middleware
+// Photo + Video uploader for Progress Updates (50MB max)
+const ALLOWED_MEDIA_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+]);
+const mediaUpload = multer({
+  storage: multer.memoryStorage(),
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && ALLOWED_MEDIA_MIMES.has(file.mimetype.toLowerCase())) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPG, PNG, WebP, GIF photos or MP4, WebM, MOV videos are allowed'), false);
+    }
+  },
+  limits: { fileSize: 50 * 1024 * 1024, files: 1 },
+});
+
+const handleMediaUpload = (req, res, next) => {
+  mediaUpload.single('media')(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({ message: 'File is too large. Maximum size is 50MB.' });
+    }
+    return res.status(400).json({ message: err.message || 'Media upload failed' });
+  });
+};
+
+// Strict Admin JWT middleware (rejects client tokens!)
 const authenticateToken = async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-
   if (!token) {
     return res.status(401).json({ message: 'Authentication required' });
   }
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    if (decoded.role && decoded.role !== 'admin') {
+      return res.status(403).json({ message: 'Admin privileges required.' });
+    }
+
     const db = await getDb();
     const admin = queryOne(
       db,
@@ -201,7 +245,7 @@ const authenticateToken = async (req, res, next) => {
   }
 };
 
-// Serve uploaded images from R2 or local disk
+// Serve uploaded images & videos with HTTP Range support (for mobile video playback)
 const serveUploadHandler = async (req, res) => {
   const filename = path.basename(req.params.filename || '');
   if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
@@ -218,22 +262,66 @@ const serveUploadHandler = async (req, res) => {
   if (isR2Configured) {
     const obj = await getObjectFromR2(`uploads/${filename}`);
     if (obj && obj.buffer) {
-      res.set('Content-Type', obj.contentType || 'application/octet-stream');
+      const total = obj.buffer.length;
+      const contentType = obj.contentType || 'application/octet-stream';
+      res.set('Accept-Ranges', 'bytes');
       res.set('Cache-Control', 'public, max-age=31536000, immutable');
       res.set('X-Content-Type-Options', 'nosniff');
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+        const start = parseInt(startStr, 10) || 0;
+        const end = endStr ? Math.min(total - 1, parseInt(endStr, 10)) : total - 1;
+        if (start >= total || start > end) {
+          res.status(416).set('Content-Range', `bytes */${total}`);
+          return res.end();
+        }
+        const chunk = obj.buffer.subarray(start, end + 1);
+        res.status(206).set({
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': chunk.length,
+          'Content-Type': contentType,
+        });
+        return res.send(chunk);
+      }
+
+      res.set('Content-Type', contentType);
+      res.set('Content-Length', total);
       return res.send(obj.buffer);
     }
   }
 
-  return res.status(404).json({ message: 'Image not found' });
+  return res.status(404).json({ message: 'Media file not found' });
 };
 
 app.get('/uploads/:filename', serveUploadHandler);
 app.get('/api/uploads/:filename', serveUploadHandler);
 app.use(express.static(publicDir));
 
+// Mount Client Portal + Admin CRM routes and CMS routes
+app.use(
+  '/api',
+  createPortalRouter({
+    JWT_SECRET,
+    authenticateAdmin: authenticateToken,
+    handleMediaUpload,
+    storeVerifiedMedia,
+    removeStoredMedia,
+  })
+);
+app.use(
+  '/api',
+  createCmsRouter({
+    authenticateAdmin: authenticateToken,
+    handleImageUpload,
+    storeVerifiedImage,
+    removeStoredMedia,
+  })
+);
+
 // ============================================================
-// AUTHENTICATION & SECURITY
+// ADMIN AUTHENTICATION & SECURITY
 // ============================================================
 
 app.post('/api/login', loginLimiter, async (req, res) => {
@@ -255,7 +343,6 @@ app.post('/api/login', loginLimiter, async (req, res) => {
       return res.status(401).json({ message: 'Invalid username or password.' });
     }
 
-    // Account lockout check (5 consecutive failed attempts = 15-min lock)
     if (admin.locked_until && new Date(admin.locked_until) > new Date()) {
       const minsLeft = Math.ceil((new Date(admin.locked_until) - new Date()) / 60000);
       return res.status(423).json({
@@ -269,10 +356,11 @@ app.post('/api/login', loginLimiter, async (req, res) => {
       const lockedUntil =
         attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
 
-      db.run(
-        'UPDATE admins SET failed_attempts = ?, locked_until = ? WHERE id = ?',
-        [attempts, lockedUntil, admin.id]
-      );
+      db.run('UPDATE admins SET failed_attempts = ?, locked_until = ? WHERE id = ?', [
+        attempts,
+        lockedUntil,
+        admin.id,
+      ]);
       logAudit(
         db,
         'login_failed',
@@ -289,13 +377,12 @@ app.post('/api/login', loginLimiter, async (req, res) => {
       });
     }
 
-    // Reset failed counter on success
     db.run('UPDATE admins SET failed_attempts = 0, locked_until = NULL WHERE id = ?', [admin.id]);
     logAudit(db, 'login_success', admin.username, ip, 'Signed in');
     await saveDb();
 
     const token = jwt.sign(
-      { id: admin.id, username: admin.username, tv: admin.token_version },
+      { id: admin.id, username: admin.username, role: 'admin', tv: admin.token_version },
       JWT_SECRET,
       { algorithm: 'HS256', expiresIn: '6h' }
     );
@@ -322,7 +409,7 @@ app.post('/api/admin/change-password', authenticateToken, async (req, res) => {
       return res.status(400).json({ message: 'Current password and new password are required.' });
     }
 
-    const strengthError = validatePasswordStrength(newPassword);
+    const strengthError = validatePasswordStrength(newPassword, 10);
     if (strengthError) {
       return res.status(400).json({ message: strengthError });
     }
@@ -347,7 +434,7 @@ app.post('/api/admin/change-password', authenticateToken, async (req, res) => {
     await saveDb();
 
     const freshToken = jwt.sign(
-      { id: admin.id, username: nextUsername, tv: nextVersion },
+      { id: admin.id, username: nextUsername, role: 'admin', tv: nextVersion },
       JWT_SECRET,
       { algorithm: 'HS256', expiresIn: '6h' }
     );
@@ -358,7 +445,6 @@ app.post('/api/admin/change-password', authenticateToken, async (req, res) => {
       username: nextUsername,
     });
   } catch (err) {
-    console.error('Change password error:', err);
     return res.status(500).json({ message: 'Could not update password.' });
   }
 });
@@ -374,7 +460,7 @@ app.get('/api/admin/audit-logs', authenticateToken, async (req, res) => {
 });
 
 // ============================================================
-// SITE SETTINGS, CONTACTS & LIVE THEME CMS
+// SITE SETTINGS & LIVE THEME CMS
 // ============================================================
 
 const ALLOWED_SETTING_KEYS = new Set(Object.keys(DEFAULT_SITE_SETTINGS));
@@ -384,7 +470,6 @@ app.get('/api/settings', async (req, res) => {
     const db = await getDb();
     res.json(getSiteSettingsMap(db));
   } catch (err) {
-    console.error('Get settings error:', err);
     res.status(500).json({ message: 'Failed to load site settings' });
   }
 });
@@ -399,10 +484,13 @@ app.put('/api/settings', authenticateToken, async (req, res) => {
     for (const [key, rawVal] of Object.entries(incoming)) {
       if (!ALLOWED_SETTING_KEYS.has(key)) continue;
 
-      const value = sanitizeText(String(rawVal ?? ''), key.includes('Body') || key.includes('Description') ? 1000 : 220);
+      const value = sanitizeText(
+        String(rawVal ?? ''),
+        key.includes('Body') || key.includes('Description') ? 1000 : 220
+      );
 
       if ((key === 'primaryColor' || key === 'darkColor') && !isValidHexColor(value)) {
-        return res.status(400).json({ message: `Invalid color code for ${key}. Use hex like #d97706.` });
+        return res.status(400).json({ message: `Invalid color code for ${key}.` });
       }
       if (key === 'email' && value && !isValidEmail(value)) {
         return res.status(400).json({ message: 'Please enter a valid email address.' });
@@ -416,7 +504,6 @@ app.put('/api/settings', authenticateToken, async (req, res) => {
       updatedKeys.push(key);
     }
 
-    // Keep phoneHref automatically in sync with phoneDisplay
     if (incoming.phoneDisplay) {
       const digits = String(incoming.phoneDisplay).replace(/[^+\d]/g, '');
       if (digits) {
@@ -431,18 +518,14 @@ app.put('/api/settings', authenticateToken, async (req, res) => {
     logAudit(db, 'settings_updated', req.user.username, getClientIp(req), `Updated: ${updatedKeys.join(', ')}`);
     await saveDb();
 
-    res.json({
-      message: 'Website settings & theme saved!',
-      settings: getSiteSettingsMap(db),
-    });
+    res.json({ message: 'Website settings & theme saved!', settings: getSiteSettingsMap(db) });
   } catch (err) {
-    console.error('Update settings error:', err);
     res.status(500).json({ message: 'Failed to save settings' });
   }
 });
 
 // ============================================================
-// WEBSITE VISITS ANALYTICS
+// ANALYTICS
 // ============================================================
 
 app.post('/api/analytics/visit', visitLimiter, async (req, res) => {
@@ -464,7 +547,6 @@ app.post('/api/analytics/visit', visitLimiter, async (req, res) => {
       [rawPath, device, referrer, visitDate, now.toISOString()]
     );
     await saveDb();
-
     res.status(201).json({ tracked: true });
   } catch (err) {
     res.status(200).json({ tracked: false });
@@ -485,27 +567,18 @@ app.get('/api/analytics/summary', authenticateToken, async (req, res) => {
       queryOne(db, 'SELECT COUNT(*) AS count FROM page_views WHERE visit_date >= ?', [
         sevenDaysAgo,
       ])?.count || 0;
-
     const mobileCount =
       queryOne(db, "SELECT COUNT(*) AS count FROM page_views WHERE device = 'mobile'")?.count || 0;
     const desktopCount = Math.max(0, totalVisits - mobileCount);
 
     const topPages = queryAll(
       db,
-      `SELECT path, COUNT(*) AS views
-       FROM page_views
-       GROUP BY path
-       ORDER BY views DESC
-       LIMIT 8`
+      `SELECT path, COUNT(*) AS views FROM page_views GROUP BY path ORDER BY views DESC LIMIT 8`
     );
 
     const rawDaily = queryAll(
       db,
-      `SELECT visit_date AS date, COUNT(*) AS views
-       FROM page_views
-       WHERE visit_date >= ?
-       GROUP BY visit_date
-       ORDER BY visit_date ASC`,
+      `SELECT visit_date AS date, COUNT(*) AS views FROM page_views WHERE visit_date >= ? GROUP BY visit_date ORDER BY visit_date ASC`,
       [sevenDaysAgo]
     );
     const dailyMap = new Map(rawDaily.map((r) => [r.date, r.views]));
@@ -525,13 +598,12 @@ app.get('/api/analytics/summary', authenticateToken, async (req, res) => {
       dailySeries,
     });
   } catch (err) {
-    console.error('Analytics summary error:', err);
     res.status(500).json({ message: 'Failed to load analytics' });
   }
 });
 
 // ============================================================
-// PROJECTS CMS
+// PORTFOLIO PROJECTS CMS
 // ============================================================
 
 const formatProjectRow = (row) => ({
@@ -548,8 +620,7 @@ const formatProjectRow = (row) => ({
 app.get('/api/projects', async (req, res) => {
   try {
     const db = await getDb();
-    const rows = queryAll(db, 'SELECT * FROM projects ORDER BY id DESC');
-    res.json(rows.map(formatProjectRow));
+    res.json(queryAll(db, 'SELECT * FROM projects ORDER BY id DESC').map(formatProjectRow));
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch projects' });
   }
@@ -561,22 +632,17 @@ app.post('/api/projects', authenticateToken, handleImageUpload, async (req, res)
     const location = sanitizeText(req.body?.location, 120);
     const category = sanitizeText(req.body?.category || 'Construction', 60);
     const description = sanitizeText(req.body?.description, 600);
-    const fallbackUrl = sanitizeText(req.body?.imageUrl, 300);
-
-    if (!title) {
-      return res.status(400).json({ message: 'Project title is required.' });
-    }
+    if (!title) return res.status(400).json({ message: 'Project title is required.' });
 
     let imageKey = '';
-    let imageUrl = fallbackUrl && fallbackUrl.startsWith('/img/') ? fallbackUrl : '/img/IMG-20240623-WA0157.jpg';
-
+    let imageUrl = '/img/IMG-20240623-WA0157.jpg';
     if (req.file) {
       try {
         const stored = await storeVerifiedImage(req.file);
         imageKey = stored.relativeKey;
         imageUrl = stored.imageUrl;
-      } catch (imgErr) {
-        return res.status(400).json({ message: 'File is not a valid JPG, PNG, GIF, or WebP image.' });
+      } catch (e) {
+        return res.status(400).json({ message: 'Invalid image file.' });
       }
     }
 
@@ -589,10 +655,8 @@ app.post('/api/projects', authenticateToken, handleImageUpload, async (req, res)
     const inserted = queryOne(db, 'SELECT * FROM projects ORDER BY id DESC LIMIT 1');
     logAudit(db, 'project_created', req.user.username, getClientIp(req), title);
     await saveDb();
-
     res.status(201).json({ message: 'Project added!', project: formatProjectRow(inserted) });
   } catch (err) {
-    console.error('Create project error:', err);
     res.status(500).json({ message: 'Failed to create project' });
   }
 });
@@ -602,9 +666,7 @@ app.put('/api/projects/:id', authenticateToken, handleImageUpload, async (req, r
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM projects WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Project not found' });
-    }
+    if (!existing) return res.status(404).json({ message: 'Project not found' });
 
     const title = sanitizeText(req.body?.title, 120) || existing.title;
     const location =
@@ -619,31 +681,25 @@ app.put('/api/projects/:id', authenticateToken, handleImageUpload, async (req, r
 
     let imageKey = existing.image_key;
     let imageUrl = existing.image_url;
-
     if (req.file) {
       try {
         const stored = await storeVerifiedImage(req.file);
-        await removeStoredImage(existing.image_key);
+        await removeStoredMedia(existing.image_key);
         imageKey = stored.relativeKey;
         imageUrl = stored.imageUrl;
-      } catch (imgErr) {
-        return res.status(400).json({ message: 'File is not a valid JPG, PNG, GIF, or WebP image.' });
+      } catch (e) {
+        return res.status(400).json({ message: 'Invalid image file.' });
       }
     }
 
     db.run(
-      `UPDATE projects
-       SET title = ?, location = ?, category = ?, description = ?, image_key = ?, image_url = ?
-       WHERE id = ?`,
+      `UPDATE projects SET title = ?, location = ?, category = ?, description = ?, image_key = ?, image_url = ? WHERE id = ?`,
       [title, location, category, description, imageKey, imageUrl, id]
     );
     const updated = queryOne(db, 'SELECT * FROM projects WHERE id = ?', [id]);
-    logAudit(db, 'project_updated', req.user.username, getClientIp(req), title);
     await saveDb();
-
     res.json({ message: 'Project updated!', project: formatProjectRow(updated) });
   } catch (err) {
-    console.error('Update project error:', err);
     res.status(500).json({ message: 'Failed to update project' });
   }
 });
@@ -653,15 +709,10 @@ app.delete('/api/projects/:id', authenticateToken, async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM projects WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Project not found' });
-    }
-
+    if (!existing) return res.status(404).json({ message: 'Project not found' });
     db.run('DELETE FROM projects WHERE id = ?', [id]);
-    await removeStoredImage(existing.image_key);
-    logAudit(db, 'project_deleted', req.user.username, getClientIp(req), existing.title);
+    await removeStoredMedia(existing.image_key);
     await saveDb();
-
     res.json({ message: 'Project deleted.' });
   } catch (err) {
     res.status(500).json({ message: 'Failed to delete project' });
@@ -684,32 +735,25 @@ const formatGalleryRow = (row) => ({
 app.get('/api/gallery', async (req, res) => {
   try {
     const db = await getDb();
-    const rows = queryAll(db, 'SELECT * FROM gallery_items ORDER BY id DESC');
-    res.json(rows.map(formatGalleryRow));
+    res.json(queryAll(db, 'SELECT * FROM gallery_items ORDER BY id DESC').map(formatGalleryRow));
   } catch (error) {
     res.status(500).json({ message: 'Could not load gallery items' });
   }
 });
 
 app.post('/api/gallery', authenticateToken, handleImageUpload, async (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ message: 'Please choose an image to upload.' });
-  }
-
+  if (!req.file) return res.status(400).json({ message: 'Please choose an image to upload.' });
   try {
     const title = sanitizeText(req.body?.title, 120);
     const description = sanitizeText(req.body?.description, 500);
     const category = sanitizeText(req.body?.category || 'Construction', 60);
-
-    if (!title) {
-      return res.status(400).json({ message: 'Title is required.' });
-    }
+    if (!title) return res.status(400).json({ message: 'Title is required.' });
 
     let stored;
     try {
       stored = await storeVerifiedImage(req.file);
-    } catch (imgErr) {
-      return res.status(400).json({ message: 'File is not a valid JPG, PNG, GIF, or WebP image.' });
+    } catch (e) {
+      return res.status(400).json({ message: 'Invalid image file.' });
     }
 
     const db = await getDb();
@@ -718,17 +762,10 @@ app.post('/api/gallery', authenticateToken, handleImageUpload, async (req, res) 
        VALUES (?, ?, ?, ?, ?, ?)`,
       [title, description, category, stored.relativeKey, stored.imageUrl, new Date().toISOString()]
     );
-
     const inserted = queryOne(db, 'SELECT * FROM gallery_items ORDER BY id DESC LIMIT 1');
-    logAudit(db, 'gallery_uploaded', req.user.username, getClientIp(req), title);
     await saveDb();
-
-    res.status(201).json({
-      message: 'Photo uploaded successfully!',
-      item: formatGalleryRow(inserted),
-    });
+    res.status(201).json({ message: 'Photo uploaded!', item: formatGalleryRow(inserted) });
   } catch (error) {
-    console.error('Error creating gallery item:', error);
     res.status(500).json({ message: 'Could not upload photo.' });
   }
 });
@@ -738,21 +775,18 @@ app.put('/api/gallery/:id', authenticateToken, handleImageUpload, async (req, re
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Gallery item not found' });
-    }
+    if (!existing) return res.status(404).json({ message: 'Gallery item not found' });
 
     let nextImageKey = existing.image_key;
     let nextImageUrl = existing.image_url;
-
     if (req.file) {
       try {
         const stored = await storeVerifiedImage(req.file);
-        await removeStoredImage(existing.image_key);
+        await removeStoredMedia(existing.image_key);
         nextImageKey = stored.relativeKey;
         nextImageUrl = stored.imageUrl;
-      } catch (imgErr) {
-        return res.status(400).json({ message: 'File is not a valid JPG, PNG, GIF, or WebP image.' });
+      } catch (e) {
+        return res.status(400).json({ message: 'Invalid image file.' });
       }
     }
 
@@ -764,18 +798,13 @@ app.put('/api/gallery/:id', authenticateToken, handleImageUpload, async (req, re
     const nextCategory = sanitizeText(req.body?.category, 60) || existing.category;
 
     db.run(
-      `UPDATE gallery_items
-       SET title = ?, description = ?, category = ?, image_key = ?, image_url = ?
-       WHERE id = ?`,
+      `UPDATE gallery_items SET title = ?, description = ?, category = ?, image_key = ?, image_url = ? WHERE id = ?`,
       [nextTitle, nextDescription, nextCategory, nextImageKey, nextImageUrl, id]
     );
-
     const updated = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
     await saveDb();
-
     res.json({ message: 'Gallery photo updated!', item: formatGalleryRow(updated) });
   } catch (error) {
-    console.error('Error updating gallery item:', error);
     res.status(500).json({ message: 'Could not update photo.' });
   }
 });
@@ -785,15 +814,10 @@ app.delete('/api/gallery/:id', authenticateToken, async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Gallery item not found' });
-    }
-
+    if (!existing) return res.status(404).json({ message: 'Gallery item not found' });
     db.run('DELETE FROM gallery_items WHERE id = ?', [id]);
-    await removeStoredImage(existing.image_key);
-    logAudit(db, 'gallery_deleted', req.user.username, getClientIp(req), existing.title);
+    await removeStoredMedia(existing.image_key);
     await saveDb();
-
     res.json({ message: 'Gallery photo deleted.' });
   } catch (error) {
     res.status(500).json({ message: 'Could not delete photo.' });
@@ -801,16 +825,13 @@ app.delete('/api/gallery/:id', authenticateToken, async (req, res) => {
 });
 
 // ============================================================
-// CONSULTATIONS & CLIENT INQUIRIES
+// CONSULTATIONS & INQUIRIES
 // ============================================================
 
 app.post('/api/inquiries', inquiryLimiter, async (req, res) => {
   try {
-    // Silent spam honeypot field
     if (req.body?.website && String(req.body.website).trim() !== '') {
-      return res.status(201).json({
-        message: 'Thank you! We have received your message.',
-      });
+      return res.status(201).json({ message: 'Thank you! We received your message.' });
     }
 
     const name = sanitizeText(req.body?.name, 100);
@@ -828,7 +849,7 @@ app.post('/api/inquiries', inquiryLimiter, async (req, res) => {
       return res.status(400).json({ message: 'Please enter your name and tell us what you need.' });
     }
     if (!phone && (!email || !isValidEmail(email))) {
-      return res.status(400).json({ message: 'Please provide a phone number or a valid email address.' });
+      return res.status(400).json({ message: 'Please provide a phone number or valid email address.' });
     }
     if (email && !isValidEmail(email)) {
       return res.status(400).json({ message: 'Please enter a valid email address.' });
@@ -853,25 +874,35 @@ app.post('/api/inquiries', inquiryLimiter, async (req, res) => {
         new Date().toISOString(),
       ]
     );
-
     const inserted = queryOne(db, 'SELECT * FROM inquiries ORDER BY id DESC LIMIT 1');
     await saveDb();
+
+    sendAlertEmail(
+      `New Consultation Request from ${name} (${serviceType || 'General'})`,
+      `<h3>New Triple S Consultation Request</h3>
+       <p><strong>Name:</strong> ${name}<br/>
+       <strong>Phone:</strong> ${phone || '—'}<br/>
+       <strong>Email:</strong> ${email || '—'}<br/>
+       <strong>Service:</strong> ${serviceType || '—'}<br/>
+       <strong>Location:</strong> ${location || '—'}<br/>
+       <strong>Budget:</strong> ${budgetRange || '—'}<br/>
+       <strong>Prefers:</strong> ${contactMethod}</p>
+       <p>${message}</p>`
+    );
 
     res.status(201).json({
       message: 'Thank you! We received your request and our engineer will contact you shortly.',
       inquiry: inserted,
     });
   } catch (error) {
-    console.error('Error submitting inquiry:', error);
-    res.status(500).json({ message: 'Could not send your request right now. Please try WhatsApp or call us.' });
+    res.status(500).json({ message: 'Could not send request right now. Please try WhatsApp or call us.' });
   }
 });
 
 app.get('/api/inquiries', authenticateToken, async (req, res) => {
   try {
     const db = await getDb();
-    const rows = queryAll(db, 'SELECT * FROM inquiries ORDER BY id DESC');
-    res.json(rows);
+    res.json(queryAll(db, 'SELECT * FROM inquiries ORDER BY id DESC'));
   } catch (error) {
     res.status(500).json({ message: 'Failed to load inquiries' });
   }
@@ -881,22 +912,14 @@ app.patch('/api/inquiries/:id', authenticateToken, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const status = sanitizeText(req.body?.status, 30);
-    const allowed = new Set(['new', 'reviewed', 'scheduled', 'replied']);
-    if (!allowed.has(status)) {
+    if (!['new', 'reviewed', 'scheduled', 'replied'].includes(status)) {
       return res.status(400).json({ message: 'Invalid status' });
     }
-
     const db = await getDb();
-    const existing = queryOne(db, 'SELECT * FROM inquiries WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Inquiry not found' });
-    }
-
     db.run('UPDATE inquiries SET status = ? WHERE id = ?', [status, id]);
     const updated = queryOne(db, 'SELECT * FROM inquiries WHERE id = ?', [id]);
     await saveDb();
-
-    res.json({ message: 'Inquiry status updated', inquiry: updated });
+    res.json({ message: 'Inquiry updated', inquiry: updated });
   } catch (error) {
     res.status(500).json({ message: 'Failed to update inquiry' });
   }
@@ -906,14 +929,8 @@ app.delete('/api/inquiries/:id', authenticateToken, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
-    const existing = queryOne(db, 'SELECT * FROM inquiries WHERE id = ?', [id]);
-    if (!existing) {
-      return res.status(404).json({ message: 'Inquiry not found' });
-    }
-
     db.run('DELETE FROM inquiries WHERE id = ?', [id]);
     await saveDb();
-
     res.json({ message: 'Inquiry deleted' });
   } catch (error) {
     res.status(500).json({ message: 'Failed to delete inquiry' });
@@ -933,6 +950,7 @@ app.get('/api/health', async (req, res) => {
       storage: isR2Configured ? 'cloudflare-r2' : 'local',
       bucket: isR2Configured ? R2_BUCKET_NAME : null,
       prefix: isR2Configured ? R2_PREFIX : null,
+      emailAlerts: Boolean(process.env.RESEND_API_KEY && process.env.ALERT_EMAIL),
     });
   } catch (err) {
     res.status(500).json({ status: 'error', message: err.message });
@@ -943,7 +961,6 @@ app.get('/', (req, res) => {
   res.send('Backend API is running!');
 });
 
-// Global JSON error fallback
 app.use((err, req, res, next) => {
   console.error('Unhandled error:', err.message);
   res.status(err.status || 500).json({ message: 'Something went wrong on the server.' });
