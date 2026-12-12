@@ -15,8 +15,8 @@ const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'tripple_s.db');
 const DB_R2_RELATIVE_KEY = 'db/tripple_s.db';
 
 const DEFAULT_SITE_SETTINGS = {
-  companyName: 'Triple S Expendable Civil Engineers Ltd',
-  shortName: 'Triple S Civil Engineers',
+  companyName: 'Triple S Expendables Civil Engineers Ltd',
+  shortName: 'EXPENDABLES CIVIL ENGINEERS LTD',
   tagline: 'You dream it, we build it — strong, neat, and on time.',
   location: 'Nansana, Wakiso District, Uganda',
   phoneDisplay: '+256 751 299 834',
@@ -146,7 +146,7 @@ const DEFAULT_TESTIMONIALS = [
     rating: 5,
     image_url: '/img/Client3.jpeg',
     quote:
-      'Triple S Expendable Civil Engineers Ltd has skilled workers and disciplined site supervision. They deliver exactly what they promise.',
+      'Triple S Expendables Civil Engineers Ltd has skilled workers and disciplined site supervision. They deliver exactly what they promise.',
   },
 ];
 
@@ -451,12 +451,21 @@ function initSchemaAndSeeds() {
 
   // Seed default settings
   for (const [key, value] of Object.entries(DEFAULT_SITE_SETTINGS)) {
-    const existing = queryOne(_db, 'SELECT key FROM site_settings WHERE key = ?', [key]);
+    const existing = queryOne(_db, 'SELECT key, value FROM site_settings WHERE key = ?', [key]);
     if (!existing) {
       _db.run(
         'INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?)',
         [key, String(value), now]
       );
+    } else if (
+      (key === 'companyName' && existing.value === 'Triple S Expendable Civil Engineers Ltd') ||
+      (key === 'shortName' && existing.value === 'Triple S Civil Engineers')
+    ) {
+      _db.run('UPDATE site_settings SET value = ?, updated_at = ? WHERE key = ?', [
+        String(value),
+        now,
+        key,
+      ]);
     }
   }
 
