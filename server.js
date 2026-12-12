@@ -181,6 +181,35 @@ const handleImageUpload = (req, res, next) => {
   });
 };
 
+// Multi-image uploader for Projects CMS (up to 15 photos at once, 6MB each)
+const projectMultiUpload = multer({
+  storage: multer.memoryStorage(),
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && ALLOWED_IMAGE_MIMES.has(file.mimetype.toLowerCase())) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPG, PNG, GIF, or WebP images are allowed'), false);
+    }
+  },
+  limits: { fileSize: 6 * 1024 * 1024, files: 15 },
+});
+
+const handleProjectImagesUpload = (req, res, next) => {
+  projectMultiUpload.fields([
+    { name: 'images', maxCount: 15 },
+    { name: 'image', maxCount: 1 },
+  ])(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({ message: 'One of the photos is too large. Maximum size is 6MB per photo.' });
+    }
+    if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+      return res.status(400).json({ message: 'You can upload up to 15 photos at once per project.' });
+    }
+    return res.status(400).json({ message: err.message || 'Photo upload failed' });
+  });
+};
+
 // Photo + Video uploader for Progress Updates (50MB max)
 const ALLOWED_MEDIA_MIMES = new Set([
   'image/jpeg',
@@ -603,19 +632,55 @@ app.get('/api/analytics/summary', authenticateToken, async (req, res) => {
 });
 
 // ============================================================
-// PORTFOLIO PROJECTS CMS
+// PORTFOLIO PROJECTS CMS (Supports Multiple Photos Per Project)
 // ============================================================
 
-const formatProjectRow = (row) => ({
-  id: row.id,
-  title: row.title,
-  location: row.location || '',
-  category: row.category || 'Construction',
-  description: row.description || '',
-  image: row.image_url,
-  featured: Boolean(row.featured),
-  createdAt: row.created_at,
-});
+const parseProjectMedia = (row) => {
+  let list = [];
+  if (row.images_json) {
+    try {
+      const parsed = JSON.parse(row.images_json);
+      if (Array.isArray(parsed)) {
+        list = parsed
+          .filter((item) => item && typeof item.url === 'string' && item.url.trim())
+          .map((item) => ({ key: item.key || '', url: item.url }));
+      }
+    } catch (e) {
+      list = [];
+    }
+  }
+  if (list.length === 0 && row.image_url) {
+    list = [{ key: row.image_key || '', url: row.image_url }];
+  }
+  return list;
+};
+
+const extractUploadedFiles = (req) => {
+  const files = [];
+  if (req.files && typeof req.files === 'object') {
+    if (Array.isArray(req.files.images)) files.push(...req.files.images);
+    if (Array.isArray(req.files.image)) files.push(...req.files.image);
+  } else if (req.file) {
+    files.push(req.file);
+  }
+  return files;
+};
+
+const formatProjectRow = (row) => {
+  const mediaList = parseProjectMedia(row);
+  const urls = mediaList.map((m) => m.url);
+  return {
+    id: row.id,
+    title: row.title,
+    location: row.location || '',
+    category: row.category || 'Construction',
+    description: row.description || '',
+    image: urls[0] || row.image_url || '/img/IMG-20240623-WA0157.jpg',
+    images: urls.length > 0 ? urls : [row.image_url || '/img/IMG-20240623-WA0157.jpg'],
+    featured: Boolean(row.featured),
+    createdAt: row.created_at,
+  };
+};
 
 app.get('/api/projects', async (req, res) => {
   try {
@@ -626,7 +691,7 @@ app.get('/api/projects', async (req, res) => {
   }
 });
 
-app.post('/api/projects', authenticateToken, handleImageUpload, async (req, res) => {
+app.post('/api/projects', authenticateToken, handleProjectImagesUpload, async (req, res) => {
   try {
     const title = sanitizeText(req.body?.title, 120);
     const location = sanitizeText(req.body?.location, 120);
@@ -634,34 +699,61 @@ app.post('/api/projects', authenticateToken, handleImageUpload, async (req, res)
     const description = sanitizeText(req.body?.description, 600);
     if (!title) return res.status(400).json({ message: 'Project title is required.' });
 
-    let imageKey = '';
-    let imageUrl = '/img/IMG-20240623-WA0157.jpg';
-    if (req.file) {
+    const uploadedFiles = extractUploadedFiles(req);
+    const storedList = [];
+
+    for (const file of uploadedFiles) {
       try {
-        const stored = await storeVerifiedImage(req.file);
-        imageKey = stored.relativeKey;
-        imageUrl = stored.imageUrl;
+        const stored = await storeVerifiedImage(file);
+        storedList.push({ key: stored.relativeKey, url: stored.imageUrl });
       } catch (e) {
-        return res.status(400).json({ message: 'Invalid image file.' });
+        for (const s of storedList) await removeStoredMedia(s.key);
+        return res.status(400).json({
+          message: 'One of the uploaded files is not a valid JPG, PNG, GIF, or WebP image.',
+        });
       }
     }
 
+    if (storedList.length === 0) {
+      storedList.push({ key: '', url: '/img/IMG-20240623-WA0157.jpg' });
+    }
+
+    const cover = storedList[0];
     const db = await getDb();
     db.run(
-      `INSERT INTO projects (title, location, category, description, image_key, image_url, featured, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
-      [title, location, category, description, imageKey, imageUrl, new Date().toISOString()]
+      `INSERT INTO projects (title, location, category, description, image_key, image_url, images_json, featured, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      [
+        title,
+        location,
+        category,
+        description,
+        cover.key,
+        cover.url,
+        JSON.stringify(storedList),
+        new Date().toISOString(),
+      ]
     );
     const inserted = queryOne(db, 'SELECT * FROM projects ORDER BY id DESC LIMIT 1');
-    logAudit(db, 'project_created', req.user.username, getClientIp(req), title);
+    logAudit(
+      db,
+      'project_created',
+      req.user.username,
+      getClientIp(req),
+      `${title} (${storedList.length} photo${storedList.length === 1 ? '' : 's'})`
+    );
     await saveDb();
-    res.status(201).json({ message: 'Project added!', project: formatProjectRow(inserted) });
+    res.status(201).json({
+      message: `Project added with ${storedList.length} photo${storedList.length === 1 ? '' : 's'}!`,
+      project: formatProjectRow(inserted),
+    });
   } catch (err) {
+    console.error('Create project error:', err);
     res.status(500).json({ message: 'Failed to create project' });
   }
 });
 
-app.put('/api/projects/:id', authenticateToken, handleImageUpload, async (req, res) => {
+app.put('/api/projects/:id', authenticateToken, handleProjectImagesUpload, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
@@ -679,27 +771,75 @@ app.put('/api/projects/:id', authenticateToken, handleImageUpload, async (req, r
         ? sanitizeText(req.body.description, 600)
         : existing.description;
 
-    let imageKey = existing.image_key;
-    let imageUrl = existing.image_url;
-    if (req.file) {
+    const currentMedia = parseProjectMedia(existing);
+    let keptMedia = [...currentMedia];
+
+    if (typeof req.body?.keepImages === 'string') {
       try {
-        const stored = await storeVerifiedImage(req.file);
-        await removeStoredMedia(existing.image_key);
-        imageKey = stored.relativeKey;
-        imageUrl = stored.imageUrl;
+        const keepUrls = JSON.parse(req.body.keepImages);
+        if (Array.isArray(keepUrls)) {
+          const byUrl = new Map(currentMedia.map((m) => [m.url, m]));
+          keptMedia = keepUrls
+            .filter((u) => typeof u === 'string' && byUrl.has(u))
+            .map((u) => byUrl.get(u));
+        }
       } catch (e) {
-        return res.status(400).json({ message: 'Invalid image file.' });
+        // Ignore malformed keepImages and keep existing
       }
     }
 
+    const uploadedFiles = extractUploadedFiles(req);
+    const newlyStored = [];
+    for (const file of uploadedFiles) {
+      if (keptMedia.length + newlyStored.length >= 20) break;
+      try {
+        const stored = await storeVerifiedImage(file);
+        newlyStored.push({ key: stored.relativeKey, url: stored.imageUrl });
+      } catch (e) {
+        for (const s of newlyStored) await removeStoredMedia(s.key);
+        return res.status(400).json({
+          message: 'One of the uploaded files is not a valid JPG, PNG, GIF, or WebP image.',
+        });
+      }
+    }
+
+    let finalMedia = [...keptMedia, ...newlyStored];
+    if (finalMedia.length === 0) {
+      finalMedia = [{ key: '', url: '/img/IMG-20240623-WA0157.jpg' }];
+    }
+
+    // Delete any removed R2/local images
+    const finalKeys = new Set(finalMedia.map((m) => m.key).filter(Boolean));
+    for (const oldItem of currentMedia) {
+      if (oldItem.key && !finalKeys.has(oldItem.key)) {
+        await removeStoredMedia(oldItem.key);
+      }
+    }
+
+    const cover = finalMedia[0];
     db.run(
-      `UPDATE projects SET title = ?, location = ?, category = ?, description = ?, image_key = ?, image_url = ? WHERE id = ?`,
-      [title, location, category, description, imageKey, imageUrl, id]
+      `UPDATE projects
+       SET title = ?, location = ?, category = ?, description = ?, image_key = ?, image_url = ?, images_json = ?
+       WHERE id = ?`,
+      [
+        title,
+        location,
+        category,
+        description,
+        cover.key,
+        cover.url,
+        JSON.stringify(finalMedia),
+        id,
+      ]
     );
     const updated = queryOne(db, 'SELECT * FROM projects WHERE id = ?', [id]);
     await saveDb();
-    res.json({ message: 'Project updated!', project: formatProjectRow(updated) });
+    res.json({
+      message: `Project updated (${finalMedia.length} photo${finalMedia.length === 1 ? '' : 's'})!`,
+      project: formatProjectRow(updated),
+    });
   } catch (err) {
+    console.error('Update project error:', err);
     res.status(500).json({ message: 'Failed to update project' });
   }
 });
@@ -710,8 +850,15 @@ app.delete('/api/projects/:id', authenticateToken, async (req, res) => {
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM projects WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ message: 'Project not found' });
+
+    const allMedia = parseProjectMedia(existing);
     db.run('DELETE FROM projects WHERE id = ?', [id]);
-    await removeStoredMedia(existing.image_key);
+    for (const m of allMedia) {
+      if (m.key) await removeStoredMedia(m.key);
+    }
+    if (existing.image_key && !allMedia.some((m) => m.key === existing.image_key)) {
+      await removeStoredMedia(existing.image_key);
+    }
     await saveDb();
     res.json({ message: 'Project deleted.' });
   } catch (err) {
