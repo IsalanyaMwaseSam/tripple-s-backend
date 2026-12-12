@@ -15,8 +15,8 @@ const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'tripple_s.db');
 const DB_R2_RELATIVE_KEY = 'db/tripple_s.db';
 
 const DEFAULT_SITE_SETTINGS = {
-  companyName: 'Triple S Expendables Civil Engineers Ltd',
-  shortName: 'EXPENDABLES CIVIL ENGINEERS LTD',
+  companyName: 'Expendables Civil Engineers Ltd',
+  shortName: 'EXPENDABLES',
   tagline: 'You dream it, we build it — strong, neat, and on time.',
   location: 'Nansana, Wakiso District, Uganda',
   phoneDisplay: '+256 751 299 834',
@@ -146,7 +146,7 @@ const DEFAULT_TESTIMONIALS = [
     rating: 5,
     image_url: '/img/Client3.jpeg',
     quote:
-      'Triple S Expendables Civil Engineers Ltd has skilled workers and disciplined site supervision. They deliver exactly what they promise.',
+      'Expendables Civil Engineers Ltd has skilled workers and disciplined site supervision. They deliver exactly what they promise.',
   },
 ];
 
@@ -458,8 +458,12 @@ function initSchemaAndSeeds() {
         [key, String(value), now]
       );
     } else if (
-      (key === 'companyName' && existing.value === 'Triple S Expendable Civil Engineers Ltd') ||
-      (key === 'shortName' && existing.value === 'Triple S Civil Engineers')
+      (key === 'companyName' &&
+        (existing.value === 'Triple S Expendable Civil Engineers Ltd' ||
+          existing.value === 'Triple S Expendables Civil Engineers Ltd')) ||
+      (key === 'shortName' &&
+        (existing.value === 'Triple S Civil Engineers' ||
+          existing.value === 'EXPENDABLES CIVIL ENGINEERS LTD'))
     ) {
       _db.run('UPDATE site_settings SET value = ?, updated_at = ? WHERE key = ?', [
         String(value),
