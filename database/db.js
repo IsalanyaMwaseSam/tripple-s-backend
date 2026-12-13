@@ -334,6 +334,7 @@ function initSchemaAndSeeds() {
       category TEXT DEFAULT 'Construction',
       image_key TEXT NOT NULL,
       image_url TEXT NOT NULL,
+      images_json TEXT DEFAULT '[]',
       created_at TEXT NOT NULL
     );
 
@@ -433,6 +434,7 @@ function initSchemaAndSeeds() {
   ensureColumn(_db, 'inquiries', 'budget_range', "TEXT DEFAULT ''");
   ensureColumn(_db, 'inquiries', 'contact_method', "TEXT DEFAULT 'WhatsApp'");
   ensureColumn(_db, 'projects', 'images_json', "TEXT DEFAULT '[]'");
+  ensureColumn(_db, 'gallery_items', 'images_json', "TEXT DEFAULT '[]'");
 
   const now = new Date().toISOString();
 

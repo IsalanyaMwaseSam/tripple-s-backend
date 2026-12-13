@@ -867,17 +867,22 @@ app.delete('/api/projects/:id', authenticateToken, async (req, res) => {
 });
 
 // ============================================================
-// GALLERY CMS
+// GALLERY CMS (Supports Grouped Multi-Photo Albums)
 // ============================================================
 
-const formatGalleryRow = (row) => ({
-  id: row.id,
-  title: row.title,
-  description: row.description || '',
-  category: row.category || 'Construction',
-  imageUrl: row.image_url,
-  createdAt: row.created_at,
-});
+const formatGalleryRow = (row) => {
+  const mediaList = parseProjectMedia(row);
+  const urls = mediaList.map((m) => m.url);
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description || '',
+    category: row.category || 'Construction',
+    imageUrl: urls[0] || row.image_url,
+    images: urls.length > 0 ? urls : [row.image_url],
+    createdAt: row.created_at,
+  };
+};
 
 app.get('/api/gallery', async (req, res) => {
   try {
@@ -888,54 +893,70 @@ app.get('/api/gallery', async (req, res) => {
   }
 });
 
-app.post('/api/gallery', authenticateToken, handleImageUpload, async (req, res) => {
-  if (!req.file) return res.status(400).json({ message: 'Please choose an image to upload.' });
+app.post('/api/gallery', authenticateToken, handleProjectImagesUpload, async (req, res) => {
+  const uploadedFiles = extractUploadedFiles(req);
+  if (uploadedFiles.length === 0) {
+    return res.status(400).json({ message: 'Please choose at least one image to upload.' });
+  }
   try {
     const title = sanitizeText(req.body?.title, 120);
     const description = sanitizeText(req.body?.description, 500);
     const category = sanitizeText(req.body?.category || 'Construction', 60);
     if (!title) return res.status(400).json({ message: 'Title is required.' });
 
-    let stored;
-    try {
-      stored = await storeVerifiedImage(req.file);
-    } catch (e) {
-      return res.status(400).json({ message: 'Invalid image file.' });
+    const storedList = [];
+    for (const file of uploadedFiles) {
+      try {
+        const stored = await storeVerifiedImage(file);
+        storedList.push({ key: stored.relativeKey, url: stored.imageUrl });
+      } catch (e) {
+        for (const s of storedList) await removeStoredMedia(s.key);
+        return res.status(400).json({
+          message: 'One of the uploaded files is not a valid JPG, PNG, GIF, or WebP image.',
+        });
+      }
     }
 
+    const cover = storedList[0];
     const db = await getDb();
     db.run(
-      `INSERT INTO gallery_items (title, description, category, image_key, image_url, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [title, description, category, stored.relativeKey, stored.imageUrl, new Date().toISOString()]
+      `INSERT INTO gallery_items (title, description, category, image_key, image_url, images_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        title,
+        description,
+        category,
+        cover.key,
+        cover.url,
+        JSON.stringify(storedList),
+        new Date().toISOString(),
+      ]
     );
     const inserted = queryOne(db, 'SELECT * FROM gallery_items ORDER BY id DESC LIMIT 1');
+    logAudit(
+      db,
+      'gallery_created',
+      req.user.username,
+      getClientIp(req),
+      `${title} (${storedList.length} photo${storedList.length === 1 ? '' : 's'})`
+    );
     await saveDb();
-    res.status(201).json({ message: 'Photo uploaded!', item: formatGalleryRow(inserted) });
+    res.status(201).json({
+      message: `Gallery album uploaded with ${storedList.length} photo${storedList.length === 1 ? '' : 's'}!`,
+      item: formatGalleryRow(inserted),
+    });
   } catch (error) {
-    res.status(500).json({ message: 'Could not upload photo.' });
+    console.error('Create gallery error:', error);
+    res.status(500).json({ message: 'Could not upload gallery photos.' });
   }
 });
 
-app.put('/api/gallery/:id', authenticateToken, handleImageUpload, async (req, res) => {
+app.put('/api/gallery/:id', authenticateToken, handleProjectImagesUpload, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ message: 'Gallery item not found' });
-
-    let nextImageKey = existing.image_key;
-    let nextImageUrl = existing.image_url;
-    if (req.file) {
-      try {
-        const stored = await storeVerifiedImage(req.file);
-        await removeStoredMedia(existing.image_key);
-        nextImageKey = stored.relativeKey;
-        nextImageUrl = stored.imageUrl;
-      } catch (e) {
-        return res.status(400).json({ message: 'Invalid image file.' });
-      }
-    }
 
     const nextTitle = sanitizeText(req.body?.title, 120) || existing.title;
     const nextDescription =
@@ -944,15 +965,77 @@ app.put('/api/gallery/:id', authenticateToken, handleImageUpload, async (req, re
         : existing.description;
     const nextCategory = sanitizeText(req.body?.category, 60) || existing.category;
 
+    const currentMedia = parseProjectMedia(existing);
+    let keptMedia = [...currentMedia];
+
+    if (typeof req.body?.keepImages === 'string') {
+      try {
+        const keepUrls = JSON.parse(req.body.keepImages);
+        if (Array.isArray(keepUrls)) {
+          const byUrl = new Map(currentMedia.map((m) => [m.url, m]));
+          keptMedia = keepUrls
+            .filter((u) => typeof u === 'string' && byUrl.has(u))
+            .map((u) => byUrl.get(u));
+        }
+      } catch (e) {
+        // Keep existing on malformed keepImages
+      }
+    }
+
+    const uploadedFiles = extractUploadedFiles(req);
+    const newlyStored = [];
+    for (const file of uploadedFiles) {
+      if (keptMedia.length + newlyStored.length >= 20) break;
+      try {
+        const stored = await storeVerifiedImage(file);
+        newlyStored.push({ key: stored.relativeKey, url: stored.imageUrl });
+      } catch (e) {
+        for (const s of newlyStored) await removeStoredMedia(s.key);
+        return res.status(400).json({
+          message: 'One of the uploaded files is not a valid JPG, PNG, GIF, or WebP image.',
+        });
+      }
+    }
+
+    const finalMedia = [...keptMedia, ...newlyStored];
+    if (finalMedia.length === 0) {
+      return res.status(400).json({
+        message: 'A gallery album must keep at least one photo (or upload a new photo).',
+      });
+    }
+
+    // Delete any removed R2/local images
+    const finalKeys = new Set(finalMedia.map((m) => m.key).filter(Boolean));
+    for (const oldItem of currentMedia) {
+      if (oldItem.key && !finalKeys.has(oldItem.key)) {
+        await removeStoredMedia(oldItem.key);
+      }
+    }
+
+    const cover = finalMedia[0];
     db.run(
-      `UPDATE gallery_items SET title = ?, description = ?, category = ?, image_key = ?, image_url = ? WHERE id = ?`,
-      [nextTitle, nextDescription, nextCategory, nextImageKey, nextImageUrl, id]
+      `UPDATE gallery_items
+       SET title = ?, description = ?, category = ?, image_key = ?, image_url = ?, images_json = ?
+       WHERE id = ?`,
+      [
+        nextTitle,
+        nextDescription,
+        nextCategory,
+        cover.key,
+        cover.url,
+        JSON.stringify(finalMedia),
+        id,
+      ]
     );
     const updated = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
     await saveDb();
-    res.json({ message: 'Gallery photo updated!', item: formatGalleryRow(updated) });
+    res.json({
+      message: `Gallery album updated (${finalMedia.length} photo${finalMedia.length === 1 ? '' : 's'})!`,
+      item: formatGalleryRow(updated),
+    });
   } catch (error) {
-    res.status(500).json({ message: 'Could not update photo.' });
+    console.error('Update gallery error:', error);
+    res.status(500).json({ message: 'Could not update gallery album.' });
   }
 });
 
@@ -962,12 +1045,19 @@ app.delete('/api/gallery/:id', authenticateToken, async (req, res) => {
     const db = await getDb();
     const existing = queryOne(db, 'SELECT * FROM gallery_items WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ message: 'Gallery item not found' });
+
+    const allMedia = parseProjectMedia(existing);
     db.run('DELETE FROM gallery_items WHERE id = ?', [id]);
-    await removeStoredMedia(existing.image_key);
+    for (const m of allMedia) {
+      if (m.key) await removeStoredMedia(m.key);
+    }
+    if (existing.image_key && !allMedia.some((m) => m.key === existing.image_key)) {
+      await removeStoredMedia(existing.image_key);
+    }
     await saveDb();
-    res.json({ message: 'Gallery photo deleted.' });
+    res.json({ message: 'Gallery album deleted.' });
   } catch (error) {
-    res.status(500).json({ message: 'Could not delete photo.' });
+    res.status(500).json({ message: 'Could not delete gallery album.' });
   }
 });
 
